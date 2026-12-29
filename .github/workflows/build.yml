@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build
@@ -33,7 +33,7 @@ jobs:
       - name: Homebrew Channel manifest
         run: python3 scripts/make-manifest.py dist/*.ipk dist/com.tk.isle.manifest.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ipk
           path: |
