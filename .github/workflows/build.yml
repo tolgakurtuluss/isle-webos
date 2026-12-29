@@ -1,0 +1,57 @@
+name: Build ipk
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build
+        run: scripts/build.sh
+
+      - name: webOS compatibility check (real firmware symbol lists)
+        run: |
+          R=work/arm-webos-linux-gnueabi_sdk-buildroot/bin/arm-webos-linux-gnueabi-readelf
+          python3 compat/check-compat.py work/stage/bin/isle --readelf $R --min 5.0.0 \
+            --bundled "$(readlink -f work/stage/lib/libSDL3.so.0)" --markdown compat.md
+          cat compat.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Homebrew Channel manifest
+        run: python3 scripts/make-manifest.py dist/*.ipk dist/com.tk.isle.manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipk
+          path: |
+            dist/*.ipk
+            dist/*.manifest.json
+          compression-level: 0
+
+      - name: Release on version bump
+        if: github.ref == 'refs/heads/main'
+        run: |
+          VER=$(python3 -c 'import json;print(json.load(open("webos/appinfo.json"))["version"])')
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            echo "v$VER already released"
+          else
+            awk -v v="## $VER" '$0==v{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+            printf '\nNo game data is included: you need your own LEGO Island 1.1 (English) disc files (see the README).\n\n### Which webOS releases can load this build\n\nChecked against library lists from real LG firmware images. "Loads" means every library and function the game needs is there; it is not a play test.\n\n' >> notes.md
+            cat compat.md >> notes.md
+            gh release create "v$VER" dist/*.ipk dist/com.tk.isle.manifest.json --title "v$VER" --notes-file notes.md
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

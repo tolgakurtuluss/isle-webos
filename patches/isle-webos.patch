@@ -1,0 +1,1003 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e1de292..85ff13e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -834,6 +834,13 @@ if (ISLE_BUILD_APP)
+     target_sources(isle PRIVATE ISLE/platform/vita.cpp)
+   elseif(DOS)
+     target_sources(isle PRIVATE ISLE/platform/dos.cpp)
++  elseif(WEBOS)
++    # LG webOS TV: see ISLE/webos/webosfiles.cpp
++    target_sources(isle PRIVATE ISLE/platform/webos.cpp ISLE/webos/webosfiles.cpp)
++    target_link_options(isle PRIVATE -static-libstdc++ -static-libgcc)
++    target_compile_definitions(isle PRIVATE ISLE_WEBOS)
++    # The .ipk ships libSDL3 in lib/ beside the program.
++    set_target_properties(isle PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
+   else()
+     target_sources(isle PRIVATE ISLE/platform/desktop.cpp)
+   endif()
+diff --git a/ISLE/islemain.cpp b/ISLE/islemain.cpp
+index 362cb25..1eeb186 100644
+--- a/ISLE/islemain.cpp
++++ b/ISLE/islemain.cpp
+@@ -83,6 +83,14 @@ static SDL_AppResult ParseArguments(int argc, char** argv)
+ 			DisplayArgumentHelp(argv[0]);
+ 			return SDL_APP_SUCCESS;
+ 		}
++#ifdef ISLE_WEBOS
++		else if (argv[i][0] == '{') {
++			// webOS passes its launch parameters as one JSON argument, e.g.
++			// {"@system_native_app":true,...}. The game has no use for them.
++			SDL_Log("Ignoring webOS launch parameters: %s", argv[i]);
++			consumed = 1;
++		}
++#endif
+ 		if (consumed <= 0) {
+ 			SDL_Log("Invalid argument(s): %s", argv[i]);
+ 			DisplayArgumentHelp(argv[0]);
+diff --git a/ISLE/platform/webos.cpp b/ISLE/platform/webos.cpp
+new file mode 100644
+index 0000000..c0bc054
+--- /dev/null
++++ b/ISLE/platform/webos.cpp
+@@ -0,0 +1,63 @@
++#include "platform.h"
++
++#include "../webos/webosfiles.h"
++
++#include <SDL3/SDL.h>
++#include <iniparser.h>
++
++// LG webOS TVs: the app runs full screen, is played with the Magic Remote
++// pointer (mouse) and arrow keys, or a gamepad. Back acts as Escape.
++class WebOSPlatform : public IslePlatform {
++public:
++	void PreInit(SDL_InitFlags& p_flags) override { WebOS_PreInit(); }
++
++	char* GetPrefPath() override { return WebOS_GetDataPath(); }
++
++	void WriteDefaultConfig(_dictionary_* p_dictionary) override
++	{
++		iniparser_set(p_dictionary, "isle:Full Screen", "true");
++		iniparser_set(p_dictionary, "isle:MSAA", "0");
++	}
++
++	void ApplyConfig(_dictionary_* p_dictionary) override { WebOS_ApplyGamePaths(p_dictionary); }
++
++	void SetWindowProperties(SDL_PropertiesID p_props) override
++	{
++		IslePlatform::SetWindowProperties(p_props);
++		SDL_SetBooleanProperty(p_props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
++	}
++
++	bool FilterEvent(const SDL_Event* p_event) override
++	{
++		// The remote's Back key becomes Escape: skips videos, opens the options menu.
++		if ((p_event->type == SDL_EVENT_KEY_DOWN || p_event->type == SDL_EVENT_KEY_UP) &&
++			(p_event->key.scancode == SDL_SCANCODE_WEBOS_BACK || p_event->key.scancode == SDL_SCANCODE_AC_BACK)) {
++			SDL_Event esc = *p_event;
++			esc.key.scancode = SDL_SCANCODE_ESCAPE;
++			esc.key.key = SDLK_ESCAPE;
++			SDL_PushEvent(&esc);
++			return false;
++		}
++		return true;
++	}
++
++	const char* GetDataErrorMessage() override { return WebOS_MissingFilesMessage(); }
++
++	bool ShowMessageBox(SDL_MessageBoxFlags p_flags, const char* p_title, const char* p_message, SDL_Window* p_window)
++		override
++	{
++		// Startup errors about missing files get the friendly explanation first.
++		if (p_message && SDL_strstr(p_message, "diskpath")) {
++			SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", p_message);
++			p_message = WebOS_MissingFilesMessage();
++		}
++		WebOS_ShowMessage(p_title, p_message);
++		return true;
++	}
++};
++
++IslePlatform* Platform()
++{
++	static WebOSPlatform g_platform;
++	return &g_platform;
++}
+diff --git a/ISLE/webos/webosfiles.cpp b/ISLE/webos/webosfiles.cpp
+new file mode 100644
+index 0000000..8fe1039
+--- /dev/null
++++ b/ISLE/webos/webosfiles.cpp
+@@ -0,0 +1,786 @@
++// webOS TV glue for isle-portable. See webosfiles.h.
++
++#include "webosfiles.h"
++
++#include <SDL3/SDL.h>
++#include <dirent.h>
++#include <errno.h>
++#include <stdarg.h>
++#include <iniparser.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <string>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <sys/utsname.h>
++#include <time.h>
++#include <unistd.h>
++#include <vector>
++
++namespace
++{
++
++std::string g_appDir;  // folder that holds the isle binary
++std::string g_dataDir; // <app>/data
++FILE* g_log = NULL;
++std::string g_lastProblem; // why the files were not found, for the error screen
++
++std::string AppDir()
++{
++	if (g_appDir.empty()) {
++		char buf[1024];
++		ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
++		if (n > 0) {
++			buf[n] = '\0';
++			char* slash = strrchr(buf, '/');
++			if (slash) {
++				*slash = '\0';
++			}
++			g_appDir = buf;
++		}
++		else {
++			g_appDir = ".";
++		}
++	}
++	return g_appDir;
++}
++
++std::string DataDir()
++{
++	if (g_dataDir.empty()) {
++		g_dataDir = AppDir() + "/data";
++		mkdir(g_dataDir.c_str(), 0755);
++	}
++	return g_dataDir;
++}
++
++void LogLine(const char* p_fmt, ...)
++{
++	char msg[2048];
++	va_list ap;
++	va_start(ap, p_fmt);
++	vsnprintf(msg, sizeof(msg), p_fmt, ap);
++	va_end(ap);
++	if (g_log) {
++		fprintf(g_log, "[%ld] %s\n", (long) time(NULL), msg);
++		fflush(g_log);
++	}
++	fprintf(stderr, "%s\n", msg);
++}
++
++void SDLCALL LogOutput(void*, int p_category, SDL_LogPriority p_priority, const char* p_message)
++{
++	static const char* names[] = {"", "TRACE", "VERBOSE", "DEBUG", "INFO", "WARN", "ERROR", "CRITICAL"};
++	const char* name = (p_priority > 0 && p_priority < SDL_LOG_PRIORITY_COUNT) ? names[p_priority] : "?";
++	LogLine("%s(%d): %s", name, p_category, p_message);
++}
++
++// Opens the log as early as possible, before main() runs.
++struct LogStarter {
++	LogStarter()
++	{
++		std::string dir = DataDir();
++		std::string path = dir + "/isle-webos.log";
++		std::string prev = dir + "/isle-webos.prev.log";
++		rename(path.c_str(), prev.c_str());
++		g_log = fopen(path.c_str(), "w");
++		SDL_SetLogOutputFunction(LogOutput, NULL);
++		SDL_SetLogPriorities(SDL_LOG_PRIORITY_INFO);
++		LogLine("isle-portable webOS test build, app folder %s", AppDir().c_str());
++	}
++} g_logStarter;
++
++bool IsDir(const std::string& p_path)
++{
++	struct stat st;
++	return stat(p_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
++}
++
++bool IsFile(const std::string& p_path)
++{
++	struct stat st;
++	return stat(p_path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
++}
++
++// Finds p_name inside p_dir, ignoring case (USB sticks and discs mix cases).
++bool FindCi(const std::string& p_dir, const char* p_name, std::string& p_out)
++{
++	DIR* d = opendir(p_dir.c_str());
++	if (!d) {
++		return false;
++	}
++	bool found = false;
++	while (struct dirent* e = readdir(d)) {
++		if (strcasecmp(e->d_name, p_name) == 0) {
++			p_out = p_dir + "/" + e->d_name;
++			found = true;
++			break;
++		}
++	}
++	closedir(d);
++	return found;
++}
++
++bool FindCiPath(const std::string& p_dir, const std::vector<const char*>& p_parts, std::string& p_out)
++{
++	std::string cur = p_dir;
++	for (const char* part : p_parts) {
++		std::string next;
++		if (!FindCi(cur, part, next)) {
++			return false;
++		}
++		cur = next;
++	}
++	p_out = cur;
++	return true;
++}
++
++std::vector<std::string> SubDirs(const std::string& p_dir)
++{
++	std::vector<std::string> out;
++	DIR* d = opendir(p_dir.c_str());
++	if (!d) {
++		return out;
++	}
++	while (struct dirent* e = readdir(d)) {
++		if (e->d_name[0] == '.' || e->d_name[0] == '$' || strcasecmp(e->d_name, "System Volume Information") == 0) {
++			continue;
++		}
++		std::string p = p_dir + "/" + e->d_name;
++		if (IsDir(p)) {
++			out.push_back(p);
++		}
++	}
++	closedir(d);
++	return out;
++}
++
++// A game folder holds LEGO/Scripts (the "CD" part) and LEGO/data (the installed part).
++// The data part may also sit where the disc keeps it: DATA/disk/LEGO/data.
++bool CheckGameRoot(const std::string& p_root, std::string& p_cd, std::string& p_hd)
++{
++	std::string tmp, marker;
++	if (FindCi(p_root, ".isle-unpacking", marker)) {
++		return false; // an unpack that did not finish
++	}
++	if (!FindCiPath(p_root, {"lego", "scripts", "isle", "isle.si"}, tmp)) {
++		return false;
++	}
++	if (FindCiPath(p_root, {"lego", "data", "world.wdb"}, tmp)) {
++		p_cd = p_root;
++		p_hd = p_root;
++		return true;
++	}
++	std::string disk;
++	if (FindCiPath(p_root, {"data", "disk"}, disk) && FindCiPath(disk, {"lego", "data", "world.wdb"}, tmp)) {
++		p_cd = p_root;
++		p_hd = disk;
++		return true;
++	}
++	LogLine("found LEGO/Scripts in %s but no WORLD.WDB (LEGO/data or DATA/disk/LEGO/data)", p_root.c_str());
++	g_lastProblem = "Found LEGO/Scripts in " + p_root + " but not the DATA folder with WORLD.WDB.";
++	return false;
++}
++
++// USB partitions are mounted at /tmp/usb/sdX/sdXN on webOS.
++std::vector<std::string> UsbRoots()
++{
++	std::vector<std::string> roots;
++	for (const std::string& dev : SubDirs("/tmp/usb")) {
++		for (const std::string& part : SubDirs(dev)) {
++			roots.push_back(part);
++		}
++	}
++	return roots;
++}
++
++bool FindGameOnUsb(std::string& p_cd, std::string& p_hd)
++{
++	for (const std::string& root : UsbRoots()) {
++		LogLine("looking on USB in %s", root.c_str());
++		if (CheckGameRoot(root, p_cd, p_hd)) {
++			return true;
++		}
++		for (const std::string& d1 : SubDirs(root)) {
++			if (CheckGameRoot(d1, p_cd, p_hd)) {
++				return true;
++			}
++			for (const std::string& d2 : SubDirs(d1)) {
++				if (CheckGameRoot(d2, p_cd, p_hd)) {
++					return true;
++				}
++			}
++		}
++	}
++	return false;
++}
++
++// ---------------------------------------------------------------- text screen
++
++struct TextScreen {
++	SDL_Window* window = NULL;
++	SDL_Renderer* renderer = NULL;
++
++	bool Open()
++	{
++		window = SDL_CreateWindow("LEGO Island", 1920, 1080, 0);
++		if (!window) {
++			LogLine("text screen: no window: %s", SDL_GetError());
++			return false;
++		}
++		renderer = SDL_CreateRenderer(window, NULL);
++		if (!renderer) {
++			LogLine("text screen: no renderer: %s", SDL_GetError());
++			SDL_DestroyWindow(window);
++			window = NULL;
++			return false;
++		}
++		return true;
++	}
++
++	void Close()
++	{
++		if (renderer) {
++			SDL_DestroyRenderer(renderer);
++		}
++		if (window) {
++			SDL_DestroyWindow(window);
++		}
++		renderer = NULL;
++		window = NULL;
++	}
++
++	// Draws a title and word-wrapped lines.
++	void Draw(const char* p_title, const char* p_body, const char* p_footer)
++	{
++		if (!renderer) {
++			return;
++		}
++		int w = 1920, h = 1080;
++		SDL_GetRenderOutputSize(renderer, &w, &h);
++		SDL_SetRenderScale(renderer, 1.0f, 1.0f);
++		SDL_SetRenderDrawColor(renderer, 16, 24, 48, 255);
++		SDL_RenderClear(renderer);
++
++		float scale = h >= 1000 ? 3.0f : 2.0f;
++		int cols = (int) (w / (8 * scale)) - 6;
++		SDL_SetRenderScale(renderer, scale * 1.5f, scale * 1.5f);
++		SDL_SetRenderDrawColor(renderer, 255, 210, 0, 255);
++		SDL_RenderDebugText(renderer, 16, 16, p_title);
++
++		SDL_SetRenderScale(renderer, scale, scale);
++		SDL_SetRenderDrawColor(renderer, 235, 235, 235, 255);
++		float y = 16 * 1.5f + 30;
++		std::string body = p_body ? p_body : "";
++		size_t pos = 0;
++		while (pos <= body.size() && y < h / scale - 30) {
++			size_t nl = body.find('\n', pos);
++			std::string para = body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
++			do {
++				std::string line = para;
++				if ((int) line.size() > cols) {
++					size_t cut = line.rfind(' ', cols);
++					if (cut == std::string::npos || cut == 0) {
++						cut = cols;
++					}
++					line = para.substr(0, cut);
++					para = para.substr(cut + (para[cut] == ' ' ? 1 : 0));
++				}
++				else {
++					para.clear();
++				}
++				SDL_RenderDebugText(renderer, 16, y, line.c_str());
++				y += 12;
++			} while (!para.empty());
++			if (nl == std::string::npos) {
++				break;
++			}
++			pos = nl + 1;
++		}
++
++		if (p_footer) {
++			SDL_SetRenderDrawColor(renderer, 150, 200, 255, 255);
++			SDL_RenderDebugText(renderer, 16, h / scale - 20, p_footer);
++		}
++		SDL_RenderPresent(renderer);
++	}
++};
++
++// ---------------------------------------------------------------- ISO 9660 reader
++
++struct IsoEntry {
++	std::string path; // bare name while listing, then relative path like LEGO/SCRIPTS/ISLE/ISLE.SI
++	uint32_t lba;
++	uint32_t size;
++};
++
++struct IsoImage {
++	FILE* f = NULL;
++	uint32_t sectorSize = 2048; // 2048 for .iso, 2352 for raw .bin
++	uint32_t headerSize = 0;
++
++	bool Open(const std::string& p_path)
++	{
++		f = fopen(p_path.c_str(), "rb");
++		if (!f) {
++			return false;
++		}
++		const uint32_t layouts[][2] = {{2048, 0}, {2352, 16}};
++		for (auto& l : layouts) {
++			char id[6] = {0};
++			if (fseeko(f, (off_t) 16 * l[0] + l[1] + 1, SEEK_SET) == 0 && fread(id, 1, 5, f) == 5 &&
++				memcmp(id, "CD001", 5) == 0) {
++				sectorSize = l[0];
++				headerSize = l[1];
++				return true;
++			}
++		}
++		fclose(f);
++		f = NULL;
++		return false;
++	}
++
++	void Close()
++	{
++		if (f) {
++			fclose(f);
++		}
++		f = NULL;
++	}
++
++	bool ReadSector(uint32_t p_lba, uint8_t* p_buf)
++	{
++		return fseeko(f, (off_t) p_lba * sectorSize + headerSize, SEEK_SET) == 0 && fread(p_buf, 1, 2048, f) == 2048;
++	}
++
++	static uint32_t Le32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t) p[3] << 24); }
++
++	// Lists a directory; dirs get size 0 and are marked by isDir.
++	bool ListDir(uint32_t p_lba, uint32_t p_size, std::vector<IsoEntry>& p_files, std::vector<IsoEntry>& p_dirs)
++	{
++		uint8_t sec[2048];
++		uint32_t sectors = (p_size + 2047) / 2048;
++		for (uint32_t s = 0; s < sectors; s++) {
++			if (!ReadSector(p_lba + s, sec)) {
++				return false;
++			}
++			uint32_t off = 0;
++			while (off < 2048) {
++				uint8_t len = sec[off];
++				if (len == 0 || off + len > 2048) {
++					break;
++				}
++				const uint8_t* r = sec + off;
++				uint8_t nameLen = r[32];
++				std::string name((const char*) r + 33, nameLen);
++				off += len;
++				if (nameLen == 1 && (name[0] == 0 || name[0] == 1)) {
++					continue;
++				}
++				size_t semi = name.find(';');
++				if (semi != std::string::npos) {
++					name.resize(semi);
++				}
++				if (!name.empty() && name.back() == '.') {
++					name.pop_back();
++				}
++				IsoEntry e{name, Le32(r + 2), Le32(r + 10)};
++				if (r[25] & 2) {
++					p_dirs.push_back(e);
++				}
++				else {
++					p_files.push_back(e);
++				}
++			}
++		}
++		return true;
++	}
++
++	// Walks a directory tree and appends files with paths prefixed by p_prefix.
++	bool Walk(uint32_t p_lba, uint32_t p_size, const std::string& p_prefix, std::vector<IsoEntry>& p_out, int p_depth = 0)
++	{
++		if (p_depth > 8) {
++			return false;
++		}
++		std::vector<IsoEntry> files, dirs;
++		if (!ListDir(p_lba, p_size, files, dirs)) {
++			return false;
++		}
++		for (IsoEntry& f : files) {
++			f.path = p_prefix + f.path;
++			p_out.push_back(f);
++		}
++		for (IsoEntry& d : dirs) {
++			if (!Walk(d.lba, d.size, p_prefix + d.path + "/", p_out, p_depth + 1)) {
++				return false;
++			}
++		}
++		return true;
++	}
++
++	// Finds a directory by a case-insensitive path like {"DATA","DISK","LEGO"}.
++	bool FindDir(const std::vector<const char*>& p_parts, uint32_t& p_lba, uint32_t& p_size)
++	{
++		uint8_t pvd[2048];
++		if (!ReadSector(16, pvd)) {
++			return false;
++		}
++		p_lba = Le32(pvd + 156 + 2);
++		p_size = Le32(pvd + 156 + 10);
++		for (const char* part : p_parts) {
++			std::vector<IsoEntry> files, dirs;
++			if (!ListDir(p_lba, p_size, files, dirs)) {
++				return false;
++			}
++			bool found = false;
++			for (IsoEntry& d : dirs) {
++				if (strcasecmp(d.path.c_str(), part) == 0) {
++					p_lba = d.lba;
++					p_size = d.size;
++					found = true;
++					break;
++				}
++			}
++			if (!found) {
++				return false;
++			}
++		}
++		return true;
++	}
++};
++
++} // namespace
++
++// ---------------------------------------------------------------- unpacking
++
++namespace
++{
++
++bool MakeDirs(const std::string& p_path)
++{
++	std::string cur;
++	size_t pos = 0;
++	while (pos != std::string::npos) {
++		pos = p_path.find('/', pos + 1);
++		cur = p_path.substr(0, pos);
++		if (!cur.empty() && !IsDir(cur) && mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
++			return false;
++		}
++	}
++	return true;
++}
++
++uint64_t FreeBytes(const std::string& p_path)
++{
++	struct statvfs st;
++	if (statvfs(p_path.c_str(), &st) != 0) {
++		return 0;
++	}
++	return (uint64_t) st.f_bavail * st.f_frsize;
++}
++
++bool FindIsoOnUsb(std::string& p_iso)
++{
++	for (const std::string& root : UsbRoots()) {
++		std::vector<std::string> dirs = {root};
++		for (const std::string& d : SubDirs(root)) {
++			dirs.push_back(d);
++		}
++		for (const std::string& dir : dirs) {
++			DIR* d = opendir(dir.c_str());
++			if (!d) {
++				continue;
++			}
++			while (struct dirent* e = readdir(d)) {
++				size_t n = strlen(e->d_name);
++				if (e->d_name[0] == '.' || n < 5) {
++					continue;
++				}
++				const char* ext = e->d_name + n - 4;
++				if (strcasecmp(ext, ".iso") != 0 && strcasecmp(ext, ".bin") != 0) {
++					continue;
++				}
++				std::string path = dir + "/" + e->d_name;
++				struct stat st;
++				if (stat(path.c_str(), &st) != 0 || st.st_size < 100LL * 1024 * 1024) {
++					continue;
++				}
++				IsoImage iso;
++				if (!iso.Open(path)) {
++					continue;
++				}
++				uint32_t lba, size;
++				bool isLego = iso.FindDir({"LEGO", "SCRIPTS", "ISLE"}, lba, size);
++				iso.Close();
++				if (isLego) {
++					p_iso = path;
++					closedir(d);
++					return true;
++				}
++				LogLine("%s is a disc image but has no LEGO/SCRIPTS/ISLE folder", path.c_str());
++			}
++			closedir(d);
++		}
++	}
++	return false;
++}
++
++// Unpacks LEGO/ and DATA/DISK/LEGO/ from the image into p_dest/LEGO/.
++bool UnpackIso(const std::string& p_isoPath, const std::string& p_dest)
++{
++	IsoImage iso;
++	if (!iso.Open(p_isoPath)) {
++		g_lastProblem = "Could not read " + p_isoPath;
++		return false;
++	}
++	std::vector<IsoEntry> files;
++	uint32_t lba, size;
++	if (!iso.FindDir({"LEGO"}, lba, size) || !iso.Walk(lba, size, "LEGO/", files)) {
++		iso.Close();
++		g_lastProblem = "The disc image has no readable LEGO folder.";
++		return false;
++	}
++	if (iso.FindDir({"DATA", "DISK", "LEGO"}, lba, size)) {
++		iso.Walk(lba, size, "LEGO/", files);
++	}
++
++	uint64_t total = 0;
++	for (const IsoEntry& f : files) {
++		total += f.size;
++	}
++	LogLine("unpacking %u files, %llu MB from %s to %s", (unsigned) files.size(),
++			(unsigned long long) (total >> 20), p_isoPath.c_str(), p_dest.c_str());
++
++	if (!MakeDirs(p_dest)) {
++		g_lastProblem = "Could not create " + p_dest;
++		iso.Close();
++		return false;
++	}
++	std::string marker = p_dest + "/.isle-unpacking";
++	FILE* m = fopen(marker.c_str(), "w");
++	if (m) {
++		fclose(m);
++	}
++
++	TextScreen screen;
++	bool haveScreen = screen.Open();
++	std::vector<uint8_t> buf(64 * 2048);
++	uint64_t done = 0;
++	int lastPercent = -1;
++	bool ok = true;
++
++	for (const IsoEntry& f : files) {
++		std::string out = p_dest + "/" + f.path;
++		MakeDirs(out.substr(0, out.rfind('/')));
++		FILE* o = fopen(out.c_str(), "wb");
++		if (!o) {
++			g_lastProblem = "Could not write " + out + " (" + strerror(errno) + ")";
++			ok = false;
++			break;
++		}
++		uint32_t left = f.size;
++		uint32_t sector = f.lba;
++		while (left > 0 && ok) {
++			uint32_t chunk;
++			if (iso.sectorSize == 2048) {
++				chunk = left < buf.size() ? left : (uint32_t) buf.size();
++				size_t want = (chunk + 2047) & ~2047u;
++				if (fseeko(iso.f, (off_t) sector * 2048, SEEK_SET) != 0 || fread(buf.data(), 1, want, iso.f) < chunk) {
++					ok = false;
++				}
++				sector += (uint32_t) (want / 2048);
++			}
++			else {
++				chunk = left < 2048 ? left : 2048;
++				ok = iso.ReadSector(sector++, buf.data());
++			}
++			if (ok && fwrite(buf.data(), 1, chunk, o) != chunk) {
++				g_lastProblem = "Could not write " + out + " (" + strerror(errno) + ")";
++				ok = false;
++			}
++			left -= chunk;
++			done += chunk;
++			int percent = total ? (int) (done * 100 / total) : 100;
++			if (percent != lastPercent) {
++				lastPercent = percent;
++				SDL_PumpEvents();
++				if (haveScreen) {
++					char body[512];
++					snprintf(body, sizeof(body),
++							 "Unpacking the game files from your disc image. This happens only once.\n\n"
++							 "%d%%  (%llu of %llu MB)\n\nFrom: %s\nTo: %s",
++							 percent, (unsigned long long) (done >> 20), (unsigned long long) (total >> 20),
++							 p_isoPath.c_str(), p_dest.c_str());
++					screen.Draw("LEGO Island", body, "Please wait.");
++				}
++			}
++		}
++		if (fclose(o) != 0) {
++			ok = false;
++		}
++		if (!ok) {
++			if (g_lastProblem.empty()) {
++				g_lastProblem = "Reading the disc image failed at " + f.path;
++			}
++			break;
++		}
++	}
++	iso.Close();
++	screen.Close();
++	if (ok) {
++		remove(marker.c_str());
++		LogLine("unpacked %llu MB", (unsigned long long) (done >> 20));
++	}
++	else {
++		LogLine("unpack failed: %s", g_lastProblem.c_str());
++	}
++	return ok;
++}
++
++void LogSystem()
++{
++	struct utsname u;
++	if (uname(&u) == 0) {
++		LogLine("kernel %s %s %s", u.sysname, u.release, u.machine);
++	}
++	const char* files[] = {"/etc/starfish-release", "/var/run/nyx/os_info.json"};
++	for (const char* f : files) {
++		FILE* fp = fopen(f, "r");
++		if (fp) {
++			char line[256];
++			int n = 0;
++			while (n++ < 20 && fgets(line, sizeof(line), fp)) {
++				line[strcspn(line, "\r\n")] = '\0';
++				LogLine("%s: %s", f, line);
++			}
++			fclose(fp);
++		}
++	}
++	FILE* mem = fopen("/proc/meminfo", "r");
++	if (mem) {
++		char line[256];
++		int n = 0;
++		while (n++ < 3 && fgets(line, sizeof(line), mem)) {
++			line[strcspn(line, "\r\n")] = '\0';
++			LogLine("%s", line);
++		}
++		fclose(mem);
++	}
++	LogLine("free space in %s: %llu MB", DataDir().c_str(), (unsigned long long) (FreeBytes(DataDir()) >> 20));
++}
++
++} // namespace
++
++char* WebOS_GetDataPath()
++{
++	return SDL_strdup((DataDir() + "/").c_str());
++}
++
++void WebOS_PreInit()
++{
++	LogSystem();
++	// Let the game get the Back key (it acts as Escape) instead of webOS opening the launcher.
++	SDL_SetHint(SDL_HINT_WEBOS_ACCESS_POLICY_KEYS_BACK, "true");
++	// Keep the Magic Remote pointer awake longer; the game is played with it.
++	SDL_SetHint(SDL_HINT_WEBOS_CURSOR_SLEEP_TIME, "20000");
++}
++
++void WebOS_ApplyGamePaths(_dictionary_* p_dictionary)
++{
++	std::string cd, hd;
++	std::string internal = DataDir() + "/game";
++	bool found = CheckGameRoot(internal, cd, hd);
++	if (found) {
++		LogLine("using game files copied to the TV: %s", internal.c_str());
++	}
++	if (!found) {
++		found = FindGameOnUsb(cd, hd);
++		if (found) {
++			LogLine("using game files on USB: cd %s, disk %s", cd.c_str(), hd.c_str());
++		}
++	}
++	if (!found) {
++		std::string iso;
++		if (FindIsoOnUsb(iso)) {
++			LogLine("found disc image %s", iso.c_str());
++			// About 550 MB: unpack to the TV if there is room, else next to the image on USB.
++			const uint64_t need = 700ull << 20;
++			std::string isoDir = iso.substr(0, iso.rfind('/'));
++			std::vector<std::string> targets;
++			if (FreeBytes(DataDir()) > need) {
++				targets.push_back(internal);
++			}
++			if (FreeBytes(isoDir) > need) {
++				targets.push_back(isoDir + "/LEGO Island files");
++			}
++			if (targets.empty()) {
++				g_lastProblem = "Found " + iso +
++								" but there is not enough free space to unpack it (about 600 MB needed) on the TV "
++								"or on the USB drive.";
++			}
++			for (const std::string& t : targets) {
++				if (UnpackIso(iso, t) && CheckGameRoot(t, cd, hd)) {
++					found = true;
++					break;
++				}
++			}
++		}
++	}
++
++	if (found) {
++		iniparser_set(p_dictionary, "isle:diskpath", hd.c_str());
++		iniparser_set(p_dictionary, "isle:cdpath", cd.c_str());
++	}
++	else {
++		LogLine("no LEGO Island files found (USB roots checked: %u)", (unsigned) UsbRoots().size());
++	}
++	iniparser_set(p_dictionary, "isle:savepath", DataDir().c_str());
++}
++
++const char* WebOS_MissingFilesMessage()
++{
++	static std::string msg;
++	msg = "The LEGO Island game files were not found.\n\n"
++		  "Copy the files from your own LEGO Island 1.1 (English) disc to a USB drive, then plug it into the TV "
++		  "and start the app again. Either:\n"
++		  " - the Lego and DATA folders from the disc, at the top of the drive or in one folder, or\n"
++		  " - the disc image itself (for example LEGO_ISLANDI.ISO); the app unpacks it once.\n\n";
++	if (!g_lastProblem.empty()) {
++		msg += "Last problem: " + g_lastProblem + "\n\n";
++	}
++	msg += "Log file: " + DataDir() + "/isle-webos.log";
++	return msg.c_str();
++}
++
++void WebOS_ShowMessage(const char* p_title, const char* p_message)
++{
++	LogLine("message: %s: %s", p_title, p_message);
++	TextScreen screen;
++	if (!screen.Open()) {
++		return;
++	}
++	Uint64 start = SDL_GetTicks();
++	bool done = false;
++	while (!done && SDL_GetTicks() - start < 5 * 60 * 1000) {
++		screen.Draw(p_title, p_message, "Press OK or Back to close.");
++		SDL_Event e;
++		while (SDL_WaitEventTimeout(&e, 500)) {
++			if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
++				e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
++				done = true;
++			}
++			if (e.type == SDL_EVENT_KEY_DOWN && SDL_GetTicks() - start > 500) {
++				SDL_Scancode s = e.key.scancode;
++				if (s == SDL_SCANCODE_RETURN || s == SDL_SCANCODE_ESCAPE || s == SDL_SCANCODE_WEBOS_BACK ||
++					s == SDL_SCANCODE_AC_BACK || s == SDL_SCANCODE_KP_ENTER) {
++					done = true;
++				}
++			}
++			if (done) {
++				break;
++			}
++		}
++	}
++	screen.Close();
++}
+diff --git a/ISLE/webos/webosfiles.h b/ISLE/webos/webosfiles.h
+new file mode 100644
+index 0000000..939cb29
+--- /dev/null
++++ b/ISLE/webos/webosfiles.h
+@@ -0,0 +1,26 @@
++#ifndef ISLE_WEBOS_FILES_H
++#define ISLE_WEBOS_FILES_H
++
++// webOS TV glue for isle-portable: log file, app data folder, finding the
++// LEGO Island files on a USB drive (or unpacking them from a disc image),
++// and a simple text screen for messages, since the TV has no message boxes.
++
++struct _dictionary_;
++
++// Returns "<app folder>/data/" (malloc'd with SDL_strdup), creating it if needed.
++char* WebOS_GetDataPath();
++
++// Logs TV details and sets the hints a TV app needs. Call before SDL_Init.
++void WebOS_PreInit();
++
++// Finds the game files (app data, USB folders, or a .iso on USB that it unpacks)
++// and writes isle:diskpath / isle:cdpath into the config. Call after SDL_Init.
++void WebOS_ApplyGamePaths(_dictionary_* p_dictionary);
++
++// Friendly text for when the game files are missing.
++const char* WebOS_MissingFilesMessage();
++
++// Shows a full-screen text message until OK or Back is pressed.
++void WebOS_ShowMessage(const char* p_title, const char* p_message);
++
++#endif // ISLE_WEBOS_FILES_H
+diff --git a/LEGO1/lego/legoomni/src/video/legovideomanager.cpp b/LEGO1/lego/legoomni/src/video/legovideomanager.cpp
+index 6d66dff..6da7a8a 100644
+--- a/LEGO1/lego/legoomni/src/video/legovideomanager.cpp
++++ b/LEGO1/lego/legoomni/src/video/legovideomanager.cpp
+@@ -19,6 +19,8 @@
+ #include "realtime/realtime.h"
+ #include "roi/legoroi.h"
+ #include "tgl/d3drm/tglimpl.h"
++
++#include <SDL3/SDL_log.h>
+ #include "viewmanager/viewroi.h"
+ 
+ #include <assert.h>
+@@ -129,10 +131,19 @@ MxResult LegoVideoManager::Create(MxVideoParam& p_videoParam, MxU32 p_frequencyM
+ 		deviceEnumerate.FilterUnsupportedDevices();
+ 		r = deviceEnumerate.GetBestDevice();
+ 		assert(r >= 0);
+-		r = deviceEnumerate.GetDevice(r, pdd, pd3d);
++		if (r >= 0) {
++			r = deviceEnumerate.GetDevice(r, pdd, pd3d);
++		}
+ 		assert(r >= 0 && pdd && pd3d);
+ 	}
+ 
++	// No usable 3D device (for example DirectDraw setup failed during enumeration):
++	// fail cleanly instead of using a null device below.
++	if (r < 0 || !pdd || !pd3d) {
++		SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "LegoVideoManager: no usable 3D device found");
++		goto done;
++	}
++
+ 	m_direct3d->SetDevice(deviceEnumerate, pdd, pd3d);
+ 
+ 	if (!pd3d->m_HWDesc.dcmColorModel && pd3d->m_HELDesc.dcmColorModel != D3DCOLOR_RGB) {
+diff --git a/miniwin/CMakeLists.txt b/miniwin/CMakeLists.txt
+index 421ce96..f69624d 100644
+--- a/miniwin/CMakeLists.txt
++++ b/miniwin/CMakeLists.txt
+@@ -176,6 +176,9 @@ if(USE_PALETTE_SW_RENDER IN_LIST GRAPHICS_BACKENDS)
+ endif()
+ 
+ target_compile_definitions(miniwin PUBLIC MINIWIN)
++if(WEBOS)
++  target_compile_definitions(miniwin PRIVATE MINIWIN_WEBOS)
++endif()
+ 
+ target_include_directories(miniwin
+   PRIVATE
+diff --git a/miniwin/src/ddraw/ddraw.cpp b/miniwin/src/ddraw/ddraw.cpp
+index 42181e8..79eae7a 100644
+--- a/miniwin/src/ddraw/ddraw.cpp
++++ b/miniwin/src/ddraw/ddraw.cpp
+@@ -286,7 +286,19 @@ HRESULT DirectDrawImpl::SetCooperativeLevel(HWND hWnd, DDSCLFlags dwFlags)
+ 			return DDERR_INVALIDPARAMS;
+ 		}
+ 
+-#ifndef __EMSCRIPTEN__
++#if defined(MINIWIN_WEBOS)
++		// webOS: the TV shell always shows the app full screen and SDL's webOS
++		// surface cannot change it, so SDL_SetWindowFullscreen reports failure
++		// (with no error text). That is not fatal there.
++		if (!SDL_SetWindowFullscreen(sdlWindow, fullscreen)) {
++			SDL_LogWarn(
++				LOG_CATEGORY_MINIWIN,
++				"SDL_SetWindowFullscreen(%d) not supported on webOS, continuing: %s",
++				fullscreen,
++				SDL_GetError()
++			);
++		}
++#elif !defined(__EMSCRIPTEN__)
+ 		if (!SDL_SetWindowFullscreen(sdlWindow, fullscreen)) {
+ 			return DDERR_GENERIC;
+ 		}

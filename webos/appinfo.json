@@ -1,0 +1,11 @@
+{
+  "id": "com.tk.isle",
+  "version": "0.0.2",
+  "vendor": "isle-portable (LEGO Island), unofficial webOS test build",
+  "type": "native",
+  "main": "isle",
+  "title": "LEGO Island (port)",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "iconColor": "#1f6fb0"
+}
