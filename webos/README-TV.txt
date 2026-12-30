@@ -1,4 +1,4 @@
-LEGO Island (isle-portable) for LG webOS TVs - unofficial test build 0.0.2
+LEGO Island (isle-portable) for LG webOS TVs - unofficial test build 0.0.3
 
 This package holds only the program. It contains NO game data.
 You need your own copy of LEGO Island 1.1 (English).
@@ -17,7 +17,11 @@ Controls:
  - Magic Remote pointer: mouse. OK clicks.
  - Arrow keys: walk and drive.
  - Back: Escape (skip videos, open the options menu).
- - Gamepads work too.
+ - Gamepads work too: DualSense, DualShock, Xbox, Switch Pro, Logitech and
+   hundreds of other USB and Bluetooth pads, from the community list packed
+   with the app (gamecontrollerdb.txt). A pad that isn't in the list gets a
+   generic layout. Your own gamecontrollerdb.txt in the data folder is loaded
+   too. The log names each pad and how it was recognised.
 
 Files the app writes, in <app folder>/data :
  - isle-webos.log (and isle-webos.prev.log from the run before)
