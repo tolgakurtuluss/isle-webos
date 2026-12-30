@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index e1de292..85ff13e 100644
+index e1de292..5f6d2b0 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -834,6 +834,13 @@ if (ISLE_BUILD_APP)
@@ -8,7 +8,7 @@ index e1de292..85ff13e 100644
      target_sources(isle PRIVATE ISLE/platform/dos.cpp)
 +  elseif(WEBOS)
 +    # LG webOS TV: see ISLE/webos/webosfiles.cpp
-+    target_sources(isle PRIVATE ISLE/platform/webos.cpp ISLE/webos/webosfiles.cpp)
++    target_sources(isle PRIVATE ISLE/platform/webos.cpp ISLE/webos/webosfiles.cpp ISLE/webos/webospads.cpp)
 +    target_link_options(isle PRIVATE -static-libstdc++ -static-libgcc)
 +    target_compile_definitions(isle PRIVATE ISLE_WEBOS)
 +    # The .ipk ships libSDL3 in lib/ beside the program.
@@ -37,10 +37,10 @@ index 362cb25..1eeb186 100644
  			DisplayArgumentHelp(argv[0]);
 diff --git a/ISLE/platform/webos.cpp b/ISLE/platform/webos.cpp
 new file mode 100644
-index 0000000..c0bc054
+index 0000000..a804553
 --- /dev/null
 +++ b/ISLE/platform/webos.cpp
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,70 @@
 +#include "platform.h"
 +
 +#include "../webos/webosfiles.h"
@@ -62,7 +62,13 @@ index 0000000..c0bc054
 +		iniparser_set(p_dictionary, "isle:MSAA", "0");
 +	}
 +
-+	void ApplyConfig(_dictionary_* p_dictionary) override { WebOS_ApplyGamePaths(p_dictionary); }
++	void ApplyConfig(_dictionary_* p_dictionary) override
++	{
++		WebOS_LoadPadMappings();
++		WebOS_ApplyGamePaths(p_dictionary);
++	}
++
++	void OnStartup() override { WebOS_AnnounceGamepads(); }
 +
 +	void SetWindowProperties(SDL_PropertiesID p_props) override
 +	{
@@ -72,6 +78,7 @@ index 0000000..c0bc054
 +
 +	bool FilterEvent(const SDL_Event* p_event) override
 +	{
++		WebOS_PadEvent(p_event);
 +		// The remote's Back key becomes Escape: skips videos, opens the options menu.
 +		if ((p_event->type == SDL_EVENT_KEY_DOWN || p_event->type == SDL_EVENT_KEY_UP) &&
 +			(p_event->key.scancode == SDL_SCANCODE_WEBOS_BACK || p_event->key.scancode == SDL_SCANCODE_AC_BACK)) {
@@ -898,16 +905,18 @@ index 0000000..8fe1039
 +}
 diff --git a/ISLE/webos/webosfiles.h b/ISLE/webos/webosfiles.h
 new file mode 100644
-index 0000000..939cb29
+index 0000000..acff1c7
 --- /dev/null
 +++ b/ISLE/webos/webosfiles.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,39 @@
 +#ifndef ISLE_WEBOS_FILES_H
 +#define ISLE_WEBOS_FILES_H
 +
 +// webOS TV glue for isle-portable: log file, app data folder, finding the
 +// LEGO Island files on a USB drive (or unpacking them from a disc image),
 +// and a simple text screen for messages, since the TV has no message boxes.
++
++#include <SDL3/SDL_events.h>
 +
 +struct _dictionary_;
 +
@@ -927,7 +936,232 @@ index 0000000..939cb29
 +// Shows a full-screen text message until OK or Back is pressed.
 +void WebOS_ShowMessage(const char* p_title, const char* p_message);
 +
++// Gamepads (webospads.cpp). After SDL_Init: loads the community list packed with
++// the app and the player's own gamecontrollerdb.txt from the data folder, and maps
++// the pads already plugged in.
++void WebOS_LoadPadMappings();
++
++// Every event: a layout for joysticks no list knows, and the pad log.
++void WebOS_PadEvent(const SDL_Event* p_event);
++
++// Once the game is up: sends "gamepad added" again for the pads already there.
++void WebOS_AnnounceGamepads();
++
 +#endif // ISLE_WEBOS_FILES_H
+diff --git a/ISLE/webos/webospads.cpp b/ISLE/webos/webospads.cpp
+new file mode 100644
+index 0000000..1bc9735
+--- /dev/null
++++ b/ISLE/webos/webospads.cpp
+@@ -0,0 +1,208 @@
++// Gamepads on LG webOS TVs for isle-portable. See webosfiles.h.
++//
++// SDL-webOS calls its platform "webOS", so the community controller list
++// (SDL_GameControllerDB), whose lines are for "Linux", never matched on the
++// TV: only SDL's built-in pads (such as the DualSense) were recognised. This
++// loads the list's Linux lines (the TV's kernel and input layer are Linux's),
++// gives a joystick that no list knows the common DirectInput layout, leaves
++// the TV's own remotes and virtual pads alone, and logs every pad.
++
++#include "webosfiles.h"
++
++#include <SDL3/SDL.h>
++
++#include <string>
++
++namespace
++{
++// The first gamepad buttons pressed go to the log, to check a pad's layout.
++int g_buttonsToLog = 40;
++
++// The TV's own remotes and virtual pads: LG's names and vendor IDs.
++bool IsTvDevice(SDL_JoystickID p_id)
++{
++	const char* name = SDL_GetJoystickNameForID(p_id);
++	const Uint16 vendor = SDL_GetJoystickVendorForID(p_id);
++	return (name && (SDL_strncmp(name, "LG ", 3) == 0 || SDL_strncmp(name, "LGE ", 4) == 0)) || vendor == 0x270e ||
++		   vendor == 0x270f;
++}
++
++// One gamecontrollerdb.txt: its Linux lines and the lines with no platform, as webOS's.
++int AddWebOSMappings(const std::string& p_path)
++{
++	size_t size = 0;
++	char* data = static_cast<char*>(SDL_LoadFile(p_path.c_str(), &size));
++	if (!data) {
++		return -1;
++	}
++	const std::string text(data, size);
++	SDL_free(data);
++	int added = 0;
++	for (size_t start = 0; start < text.size();) {
++		size_t end = text.find('\n', start);
++		end = end == std::string::npos ? text.size() : end;
++		std::string line = text.substr(start, end - start);
++		start = end + 1;
++		if (!line.empty() && line.back() == '\r') {
++			line.pop_back();
++		}
++		if (line.empty() || line[0] == '#') {
++			continue;
++		}
++		const size_t onLinux = line.find("platform:Linux");
++		if (onLinux != std::string::npos) {
++			line.replace(onLinux, SDL_strlen("platform:Linux"), "platform:webOS");
++		}
++		else if (line.find("platform:") == std::string::npos) {
++			line += line.back() == ',' ? "platform:webOS" : ",platform:webOS";
++		}
++		if (line.find("platform:webOS") != std::string::npos && SDL_AddGamepadMapping(line.c_str()) >= 0) {
++			added++;
++		}
++	}
++	return added;
++}
++
++// A joystick no mapping knows (an older USB pad, a pad in DirectInput mode): the common DirectInput
++// layout, so that it plays. SDL then sends SDL_EVENT_GAMEPAD_ADDED for it, and the game opens it.
++bool AddGenericMapping(SDL_JoystickID p_id)
++{
++	SDL_Joystick* joy = SDL_OpenJoystick(p_id);
++	if (!joy) {
++		SDL_Log("pad %u: cannot open it: %s", (unsigned) p_id, SDL_GetError());
++		return false;
++	}
++	const int buttons = SDL_GetNumJoystickButtons(joy);
++	const int axes = SDL_GetNumJoystickAxes(joy);
++	const int hats = SDL_GetNumJoystickHats(joy);
++	SDL_CloseJoystick(joy);
++	if (buttons < 4 || (axes < 2 && hats < 1)) {
++		SDL_Log(
++			"pad %u: %d buttons, %d axes, %d hats: too few for a gamepad, not used",
++			(unsigned) p_id,
++			buttons,
++			axes,
++			hats
++		);
++		return false;
++	}
++	char guid[64];
++	SDL_GUIDToString(SDL_GetJoystickGUIDForID(p_id), guid, sizeof(guid));
++	std::string name = SDL_GetJoystickNameForID(p_id) ? SDL_GetJoystickNameForID(p_id) : "Joystick";
++	for (char& c : name) {
++		c = c == ',' ? ' ' : c;
++	}
++	static const char* const kButtons[] =
++		{"x", "a", "b", "y", "leftshoulder", "rightshoulder", "lefttrigger", "righttrigger", "back", "start", "leftstick", "rightstick"};
++	std::string mapping = std::string(guid) + "," + name;
++	for (int b = 0; b < buttons && b < (int) SDL_arraysize(kButtons); b++) {
++		mapping += std::string(",") + kButtons[b] + ":b" + std::to_string(b);
++	}
++	mapping += axes >= 2 ? ",leftx:a0,lefty:a1" : "";
++	mapping += axes >= 4 ? ",rightx:a2,righty:a3" : "";
++	mapping += hats >= 1 ? ",dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8" : "";
++	mapping += ",platform:webOS";
++	if (SDL_AddGamepadMapping(mapping.c_str()) < 0) {
++		SDL_Log("pad %u: the generic layout was refused: %s", (unsigned) p_id, SDL_GetError());
++		return false;
++	}
++	SDL_Log("pad %u: generic layout (%d buttons, %d axes, %d hats): %s", (unsigned) p_id, buttons, axes, hats, mapping.c_str());
++	return SDL_IsGamepad(p_id);
++}
++
++void JoystickAdded(SDL_JoystickID p_id)
++{
++	char guid[64];
++	SDL_GUIDToString(SDL_GetJoystickGUIDForID(p_id), guid, sizeof(guid));
++	const char* name = SDL_GetJoystickNameForID(p_id);
++	const char* how;
++	if (SDL_IsGamepad(p_id)) {
++		how = "known pad (SDL's or the community list)";
++	}
++	else if (IsTvDevice(p_id)) {
++		how = "TV remote or virtual pad, not used as a gamepad";
++	}
++	else {
++		how = AddGenericMapping(p_id) ? "not in the list, generic layout" : "not used";
++	}
++	SDL_Log(
++		"pad %u: %s, %04x:%04x, GUID %s: %s",
++		(unsigned) p_id,
++		name ? name : "(no name)",
++		SDL_GetJoystickVendorForID(p_id),
++		SDL_GetJoystickProductForID(p_id),
++		guid,
++		how
++	);
++}
++} // namespace
++
++void WebOS_LoadPadMappings()
++{
++	const char* base = SDL_GetBasePath();
++	char* data = WebOS_GetDataPath();
++	const std::string files[] = {
++		std::string(base ? base : "./") + "gamecontrollerdb.txt",
++		std::string(data ? data : "./") + "gamecontrollerdb.txt"
++	};
++	SDL_free(data);
++	for (const std::string& file : files) {
++		const int added = AddWebOSMappings(file);
++		if (added >= 0) {
++			SDL_Log("pad mappings: %d from %s", added, file.c_str());
++		}
++	}
++	int count = 0;
++	SDL_JoystickID* ids = SDL_GetJoysticks(&count);
++	SDL_Log("%d joystick(s) at start", count);
++	for (int i = 0; ids && i < count; i++) {
++		JoystickAdded(ids[i]);
++	}
++	SDL_free(ids);
++}
++
++void WebOS_PadEvent(const SDL_Event* p_event)
++{
++	switch (p_event->type) {
++	case SDL_EVENT_JOYSTICK_ADDED:
++		JoystickAdded(p_event->jdevice.which);
++		break;
++	case SDL_EVENT_JOYSTICK_REMOVED:
++		SDL_Log("pad %u removed", (unsigned) p_event->jdevice.which);
++		break;
++	case SDL_EVENT_GAMEPAD_ADDED:
++		SDL_Log("gamepad %u ready: %s", (unsigned) p_event->gdevice.which, SDL_GetGamepadNameForID(p_event->gdevice.which));
++		break;
++	case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++		if (g_buttonsToLog > 0) {
++			g_buttonsToLog--;
++			SDL_Log(
++				"gamepad %u button %s",
++				(unsigned) p_event->gbutton.which,
++				SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(p_event->gbutton.button))
++			);
++		}
++		break;
++	default:
++		break;
++	}
++}
++
++void WebOS_AnnounceGamepads()
++{
++	// The setup and message screens read events themselves, so the game may have missed the
++	// "gamepad added" events of pads plugged in at start. The game skips pads it already has.
++	int count = 0;
++	SDL_JoystickID* ids = SDL_GetGamepads(&count);
++	for (int i = 0; ids && i < count; i++) {
++		if (IsTvDevice(ids[i])) {
++			continue;
++		}
++		SDL_Event e;
++		SDL_zero(e);
++		e.type = SDL_EVENT_GAMEPAD_ADDED;
++		e.gdevice.which = ids[i];
++		SDL_PushEvent(&e);
++	}
++	SDL_free(ids);
++}
 diff --git a/LEGO1/lego/legoomni/src/video/legovideomanager.cpp b/LEGO1/lego/legoomni/src/video/legovideomanager.cpp
 index 6d66dff..6da7a8a 100644
 --- a/LEGO1/lego/legoomni/src/video/legovideomanager.cpp

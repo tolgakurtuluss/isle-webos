@@ -37,6 +37,8 @@ Folder and file names don't need to match in case. If nothing is found, the app 
 | Skip video, options menu | Back | Back / View |
 | Pause | – | Start |
 
+The package carries the community gamepad list ([SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB)), so DualSense, DualShock, Xbox, Switch Pro, Logitech and hundreds of other USB and Bluetooth pads are recognised. A pad that isn't in the list gets a common generic layout. To add your own mappings, put a `gamecontrollerdb.txt` in the data folder. The TV remote is not taken as a gamepad, and `isle-webos.log` names every pad, how it was recognised and the first 40 buttons pressed.
+
 Not every control has been tried on the TV yet. A USB keyboard and mouse work too.
 
 ## Settings, saves and logs
